@@ -1,0 +1,42 @@
+name: Sync fork with upstream
+
+on:
+  schedule:
+    - cron: "37 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-fork-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ssh-key: ${{ secrets.AUTO_SYNC_SSH_KEY }}
+
+      - name: Merge upstream branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch="${{ github.event.repository.default_branch }}"
+          upstream="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.parent.full_name')"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${upstream}.git"
+          git fetch upstream "${branch}"
+          if git merge-base --is-ancestor "upstream/${branch}" HEAD; then
+            echo "Already up to date with ${upstream}:${branch}."
+            exit 0
+          fi
+          git merge --no-edit "upstream/${branch}"
+          git push origin "HEAD:${branch}"
