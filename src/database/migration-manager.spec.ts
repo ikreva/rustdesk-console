@@ -11,6 +11,10 @@ import { AddDeviceTombstones1791040000000 } from '../migrations/1791040000000-Ad
 import { AddDeviceTombstoneReleaseTracking1791126400000 } from '../migrations/1791126400000-AddDeviceTombstoneReleaseTracking';
 import { ReplaceNexusWithCustomClientBuilds1791212800000 } from '../migrations/1791212800000-ReplaceNexusWithCustomClientBuilds';
 import { SupportMariaDbDefaultGroupIndex1794700800000 } from '../migrations/1794700800000-SupportMariaDbDefaultGroupIndex';
+import { AddConsoleAuditClientOrigin1794787200000 } from '../migrations/1794787200000-AddConsoleAuditClientOrigin';
+import { NormalizeDeviceUuids1794864000000 } from '../migrations/1794864000000-NormalizeDeviceUuids';
+import { AddPeersIdIndex1794950400000 } from '../migrations/1794950400000-AddPeersIdIndex';
+import { AddCustomClientConfigName1795036800000 } from '../migrations/1795036800000-AddCustomClientConfigName';
 import { AddressBookPeer } from '../modules/address-book/entities/address-book-peer.entity';
 import { migrateDatabase } from './migration-manager';
 
@@ -23,20 +27,30 @@ describe('database migrations', () => {
     return join(directory, 'console.db');
   }
 
-  function source(database: string, synchronize = false): DataSource {
+  const migrations = [
+    InitialSchema1790985600000,
+    FixMySqlDefaultUserGroupIndex1790985600001,
+    AddPasswordResetTokens1790985600002,
+    AddDeviceTombstones1791040000000,
+    AddDeviceTombstoneReleaseTracking1791126400000,
+    ReplaceNexusWithCustomClientBuilds1791212800000,
+    SupportMariaDbDefaultGroupIndex1794700800000,
+    AddConsoleAuditClientOrigin1794787200000,
+    NormalizeDeviceUuids1794864000000,
+    AddPeersIdIndex1794950400000,
+    AddCustomClientConfigName1795036800000,
+  ];
+
+  function source(
+    database: string,
+    synchronize = false,
+    migrationClasses: (typeof migrations)[number][] = migrations,
+  ): DataSource {
     return new DataSource({
       type: 'sqlite',
       database,
       entities: DATABASE_ENTITIES,
-      migrations: [
-        InitialSchema1790985600000,
-        FixMySqlDefaultUserGroupIndex1790985600001,
-        AddPasswordResetTokens1790985600002,
-        AddDeviceTombstones1791040000000,
-        AddDeviceTombstoneReleaseTracking1791126400000,
-        ReplaceNexusWithCustomClientBuilds1791212800000,
-        SupportMariaDbDefaultGroupIndex1794700800000,
-      ],
+      migrations: migrationClasses,
       synchronize,
     });
   }
@@ -59,7 +73,7 @@ describe('database migrations', () => {
       ).toHaveLength(0);
       expect(
         await dataSource.query('SELECT name FROM migrations'),
-      ).toHaveLength(7);
+      ).toHaveLength(11);
       await dataSource.query(
         "INSERT INTO address_books (guid, owner) VALUES ('book', 'owner')",
       );
@@ -102,7 +116,90 @@ describe('database migrations', () => {
       ).toEqual([{ name: 'retained' }]);
       expect(
         await dataSource.query('SELECT name FROM migrations'),
-      ).toHaveLength(7);
+      ).toHaveLength(11);
+    } finally {
+      await dataSource.destroy();
+    }
+  });
+
+  it('adds console audit client origin columns to an existing database', async () => {
+    const database = databasePath();
+    const auditIndex = migrations.indexOf(
+      AddConsoleAuditClientOrigin1794787200000,
+    );
+    const previous = source(database, false, migrations.slice(0, auditIndex));
+    await previous.initialize();
+    try {
+      await previous.runMigrations({ transaction: 'all' });
+      await previous.query(
+        "INSERT INTO console_audits (guid, targetType, action, result) VALUES ('kept', 'role', 'role.update', 'allowed')",
+      );
+    } finally {
+      await previous.destroy();
+    }
+
+    const dataSource = source(database);
+    await dataSource.initialize();
+    try {
+      await migrateDatabase(dataSource);
+      expect(await dataSource.showMigrations()).toBe(false);
+      expect(
+        (await dataSource.driver.createSchemaBuilder().log()).upQueries,
+      ).toHaveLength(0);
+      expect(
+        await dataSource.query(
+          "SELECT action, clientIp, userAgent FROM console_audits WHERE guid = 'kept'",
+        ),
+      ).toEqual([{ action: 'role.update', clientIp: null, userAgent: null }]);
+    } finally {
+      await dataSource.destroy();
+    }
+  });
+
+  it('adds non-unique IDX_peers_id to an existing database while preserving duplicate peer IDs', async () => {
+    const database = databasePath();
+    const indexPos = migrations.indexOf(AddPeersIdIndex1794950400000);
+    const previous = source(database, false, migrations.slice(0, indexPos));
+    await previous.initialize();
+    try {
+      await previous.runMigrations({ transaction: 'all' });
+      await previous.query(
+        "INSERT INTO peers (uuid, id, status, ver, modifiedAt) VALUES ('dup-1', '123456789', 1, 1, 1), ('dup-2', '123456789', 1, 1, 1)",
+      );
+    } finally {
+      await previous.destroy();
+    }
+
+    const dataSource = source(database);
+    await dataSource.initialize();
+    try {
+      await migrateDatabase(dataSource);
+      expect(await dataSource.showMigrations()).toBe(false);
+      expect(
+        (await dataSource.driver.createSchemaBuilder().log()).upQueries,
+      ).toHaveLength(0);
+      const indexes = await dataSource.query(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'peers' AND name = 'IDX_peers_id'",
+      );
+      expect(indexes).toHaveLength(1);
+      expect(indexes[0].sql).toContain('CREATE INDEX');
+      expect(indexes[0].sql).not.toContain('UNIQUE');
+      await dataSource.query(
+        "INSERT INTO peers (uuid, id, status, ver, modifiedAt) VALUES ('dup-3', '123456789', 1, 1, 1)",
+      );
+
+      // Verify down() cleanly drops IDX_peers_id and re-running migrateDatabase restores it
+      // Undo both the configName migration and the peers_id_index migration
+      await dataSource.undoLastMigration({ transaction: 'all' });
+      await dataSource.undoLastMigration({ transaction: 'all' });
+      const afterDown = await dataSource.query(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'peers' AND name = 'IDX_peers_id'",
+      );
+      expect(afterDown).toHaveLength(0);
+      await migrateDatabase(dataSource);
+      expect(
+        (await dataSource.driver.createSchemaBuilder().log()).upQueries,
+      ).toHaveLength(0);
     } finally {
       await dataSource.destroy();
     }
@@ -121,7 +218,7 @@ describe('database migrations', () => {
       ).toHaveLength(0);
       expect(
         await dataSource.query('SELECT name FROM migrations'),
-      ).toHaveLength(7);
+      ).toHaveLength(11);
     } finally {
       await dataSource.destroy();
     }
@@ -158,7 +255,7 @@ describe('database migrations', () => {
       ).toHaveLength(0);
       expect(
         await dataSource.query('SELECT name FROM migrations'),
-      ).toHaveLength(7);
+      ).toHaveLength(11);
       const indexes = await dataSource.query(
         "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'strategies' AND sql IS NOT NULL",
       );

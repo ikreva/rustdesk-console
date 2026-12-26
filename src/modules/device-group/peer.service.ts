@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In } from 'typeorm';
-import { Peer, Sysinfo } from '../../common/entities';
+import { Repository, In, type SelectQueryBuilder } from 'typeorm';
+import { Peer, PeerStatus, Sysinfo } from '../../common/entities';
+import { buildOsFamilyWhereSql } from '../../common/utils/platform.util';
 import { User } from '../user/entities/user.entity';
 import { Strategy } from '../strategy/entities/strategy.entity';
 import { PeerQueryDto } from './dto/peer.dto';
@@ -45,9 +46,11 @@ export class PeerService {
    *
    * Filter conditions:
    * - id: filter by device ID (fuzzy match)
+   * - keyword: unified fuzzy match across ID, note, group name, hostname, and OS username
    * - status: filter by device status ('0' = disabled, '1' = normal)
    * - is_online: filter by online status ('0' = offline, '1' = online)
    * - user_name: filter by user name (fuzzy match)
+   * - device_group_guid: filter by device group GUID (exact match)
    * - device_group_name: filter by device group name (fuzzy match)
    * - os: filter by operating system (fuzzy match)
    *
@@ -61,17 +64,20 @@ export class PeerService {
     query: PeerQueryDto,
     isAdmin: boolean = false,
     webClientScope?: PermissionScope,
+    webClientCameraScope?: PermissionScope,
   ): Promise<{ data: any[]; total: number }> {
     const {
       current = 1,
       pageSize = 20,
       id,
+      keyword,
       status,
       is_online,
       user_name,
       device_group_guid,
       device_group_name,
       os,
+      os_family,
       sort_by,
       sort_order,
     } = query;
@@ -87,17 +93,8 @@ export class PeerService {
 
     // Administrators can see all devices
     if (webClientScope) {
-      // 网页授权不继承设备所有权或旧客户端 ACL，且排除重号设备。
-      queryBuilder.where('peer.status = :webActive', { webActive: 1 });
-      queryBuilder.andWhere(
-        'NOT EXISTS (SELECT 1 FROM peers duplicate WHERE duplicate.id = peer.id AND duplicate.uuid <> peer.uuid)',
-      );
-      if (!webClientScope.global) {
-        const groups = [...webClientScope.deviceGroupGuids];
-        if (!groups.length) return { data: [], total: 0 };
-        queryBuilder.andWhere('peer.deviceGroupGuid IN (:...webGroups)', {
-          webGroups: groups,
-        });
+      if (!this.applyWebClientScope(queryBuilder, webClientScope)) {
+        return { data: [], total: 0 };
       }
     } else if (!isAdmin) {
       queryBuilder.where(
@@ -122,6 +119,30 @@ export class PeerService {
     // Filter by device ID (fuzzy match)
     if (id) {
       queryBuilder.andWhere('peer.id LIKE :peerId', { peerId: `%${id}%` });
+    }
+
+    // Unified keyword search across ID, note, group name, hostname, and OS username.
+    // ESCAPE '!' avoids MySQL/MariaDB backslash escaping (e.g. Windows DOMAIN\user)
+    // and treats literal % / _ characters consistently across SQLite, MySQL, and MariaDB.
+    const trimmedKeyword = keyword?.trim();
+    if (trimmedKeyword) {
+      const escapedKeyword = trimmedKeyword.replace(/[!%_]/g, '!$&');
+      queryBuilder.andWhere(
+        `(
+          peer.id LIKE :keyword ESCAPE '!'
+          OR peer.note LIKE :keyword ESCAPE '!'
+          OR deviceGroup.name LIKE :keyword ESCAPE '!'
+          OR EXISTS (
+            SELECT 1 FROM sysinfos si_kw
+            WHERE si_kw.uuid = peer.uuid
+              AND (
+                si_kw.hostname LIKE :keyword ESCAPE '!'
+                OR si_kw.username LIKE :keyword ESCAPE '!'
+              )
+          )
+        )`,
+        { keyword: `%${escapedKeyword}%` },
+      );
     }
 
     // Filter by device status: status='0' disabled, status='1' normal
@@ -176,6 +197,17 @@ export class PeerService {
           WHERE si.uuid = peer.uuid AND si.os LIKE :osName
         )`,
         { osName: `%${os}%` },
+      );
+    }
+
+    // Filter by canonical OS family (consistent with UI platform badges)
+    if (os_family) {
+      const familyCondition = buildOsFamilyWhereSql('si_fam.os', os_family);
+      queryBuilder.andWhere(
+        `EXISTS (
+          SELECT 1 FROM sysinfos si_fam
+          WHERE si_fam.uuid = peer.uuid AND (${familyCondition})
+        )`,
       );
     }
 
@@ -239,6 +271,24 @@ export class PeerService {
       return version;
     };
 
+    const hasCameraGrant = Boolean(
+      webClientCameraScope &&
+      (webClientCameraScope.global ||
+        webClientCameraScope.deviceGroupGuids.size > 0),
+    );
+    const duplicateIds = new Set<string>();
+    if (hasCameraGrant && !webClientScope && peers.length > 0) {
+      const pageIds = [...new Set(peers.map((p) => p.id))];
+      const duplicateRows = await this.peerRepository
+        .createQueryBuilder('dup')
+        .select('dup.id', 'id')
+        .where('dup.id IN (:...pageIds)', { pageIds })
+        .groupBy('dup.id')
+        .having('COUNT(dup.uuid) > 1')
+        .getRawMany<{ id: string }>();
+      for (const row of duplicateRows) duplicateIds.add(row.id);
+    }
+
     // Convert the response format
     const data = peers.map((peer) => {
       const sysinfo = sysinfoMap.get(peer.uuid);
@@ -249,6 +299,18 @@ export class PeerService {
       const deviceGroupName =
         (peer.deviceGroup as { name?: string } | null)?.name || '';
       const presenceView = presence.byUuid.get(peer.uuid);
+      const canViewCamera = webClientCameraScope
+        ? Boolean(
+            hasCameraGrant &&
+            peer.status === PeerStatus.ACTIVE &&
+            !duplicateIds.has(peer.id) &&
+            (webClientCameraScope.global ||
+              (!!peer.deviceGroupGuid &&
+                webClientCameraScope.deviceGroupGuids.has(
+                  peer.deviceGroupGuid,
+                ))),
+          )
+        : undefined;
 
       return {
         id: peer.id,
@@ -275,10 +337,64 @@ export class PeerService {
           ip: presenceView?.ip || '',
         },
         ...(presenceView ? { presence: presenceView } : {}),
+        ...(canViewCamera !== undefined
+          ? { can_view_camera: canViewCamera }
+          : {}),
       };
     });
 
     return { data, total };
+  }
+
+  /**
+   * Apply web-client eligibility and scope filters (active, non-duplicate peers
+   * inside the caller's authorized device-group scope). Returns false when the
+   * scope is empty and the caller can short-circuit without querying the DB.
+   */
+  private applyWebClientScope(
+    qb: SelectQueryBuilder<Peer>,
+    webClientScope: PermissionScope,
+  ): boolean {
+    if (!webClientScope.global && webClientScope.deviceGroupGuids.size === 0) {
+      return false;
+    }
+    // 网页授权不继承设备所有权或旧客户端 ACL，且排除重号设备。
+    qb.where('peer.status = :webActive', { webActive: PeerStatus.ACTIVE });
+    qb.andWhere(
+      'NOT EXISTS (SELECT 1 FROM peers duplicate WHERE duplicate.id = peer.id AND duplicate.uuid <> peer.uuid)',
+    );
+    if (!webClientScope.global) {
+      qb.andWhere('peer.deviceGroupGuid IN (:...webGroups)', {
+        webGroups: [...webClientScope.deviceGroupGuids],
+      });
+    }
+    return true;
+  }
+
+  /**
+   * List distinct device groups present among active, non-duplicate devices
+   * inside the caller's web-client scope so the lobby can populate group filters
+   * without requiring admin device-group permissions.
+   */
+  async getAccessibleDeviceGroups(
+    webClientScope: PermissionScope,
+  ): Promise<{ guid: string; name: string }[]> {
+    const qb = this.peerRepository
+      .createQueryBuilder('peer')
+      .innerJoin('peer.deviceGroup', 'deviceGroup')
+      .select('deviceGroup.guid', 'guid')
+      .addSelect('deviceGroup.name', 'name');
+    if (!this.applyWebClientScope(qb, webClientScope)) {
+      return [];
+    }
+    qb.groupBy('deviceGroup.guid')
+      .addGroupBy('deviceGroup.name')
+      .orderBy('deviceGroup.name', 'ASC')
+      .addOrderBy('deviceGroup.guid', 'ASC');
+    const rows = await qb.getRawMany<{ guid: string; name: string }>();
+    return rows
+      .filter((row) => row.guid && row.name)
+      .map((row) => ({ guid: row.guid, name: row.name }));
   }
 
   /**

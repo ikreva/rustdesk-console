@@ -5,6 +5,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { SmtpSettingsService } from '../settings/services/smtp-settings.service';
 import { resolveAssetPath } from '../../common/utils/runtime-paths';
+import { errorTrace } from '../../common/logging/error-trace';
 
 @Injectable()
 /**
@@ -24,6 +25,16 @@ export class EmailService {
   private templateCache: Map<string, HandlebarsTemplateDelegate> = new Map();
 
   constructor(private readonly smtpSettingsService: SmtpSettingsService) {}
+
+  /**
+   * Whether verification-code email can be sent right now.
+   * Used to decide if the email second factor is available before login,
+   * instead of letting the user choose it and fail on the send step.
+   */
+  async isEnabled(): Promise<boolean> {
+    const config = await this.smtpSettingsService.getActiveConfig();
+    return !!config?.enabled;
+  }
 
   /**
    * Send verification code email
@@ -66,7 +77,7 @@ export class EmailService {
     } catch (error) {
       this.logger.error(
         `Failed to send verification code email: ${email}`,
-        error,
+        errorTrace(error),
       );
       return false;
     }
@@ -115,7 +126,10 @@ export class EmailService {
       this.logger.log(`Invitation email sent to: ${email}`);
       return true;
     } catch (error) {
-      this.logger.error(`Failed to send invitation email: ${email}`, error);
+      this.logger.error(
+        `Failed to send invitation email: ${email}`,
+        errorTrace(error),
+      );
       return false;
     }
   }
@@ -163,7 +177,10 @@ export class EmailService {
       this.logger.log(`Password reset email sent to: ${email}`);
       return true;
     } catch (error) {
-      this.logger.error(`Failed to send password reset email: ${email}`, error);
+      this.logger.error(
+        `Failed to send password reset email: ${email}`,
+        errorTrace(error),
+      );
       return false;
     }
   }

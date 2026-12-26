@@ -6,7 +6,10 @@ import json
 import os
 import pathlib
 import platform
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None
 import re
 import secrets
 import shutil
@@ -321,7 +324,7 @@ def health(url, expected, component):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--backend-tag', default='latest')
     parser.add_argument('--web-tag', default='latest')
     parser.add_argument('--config', type=pathlib.Path, help='Initial backend KEY=value configuration; never evaluated as shell')
@@ -348,17 +351,17 @@ def main():
     target = {'os': 'linux', 'arch': arch, 'libc': libc}
     values = database_environment(parse_environment(options.config))
     values.setdefault('JWT_SECRET', secrets.token_urlsafe(48))
-    values.setdefault('ADMIN_PASSWORD', secrets.token_urlsafe(24))
-    if not values['JWT_SECRET'] or not values['ADMIN_PASSWORD']:
-        raise ValueError('JWT_SECRET and ADMIN_PASSWORD must be nonempty')
+    if not values['JWT_SECRET']:
+        raise ValueError('JWT_SECRET must be nonempty')
     port = int(values.get('PORT', '3000'))
     if not 1024 <= port <= 65535 or port == 21114:
         raise ValueError('Backend PORT must be an unprivileged port other than 21114')
-    for executable in ['systemctl', 'sqlite3', 'useradd']:
+    for executable in ['systemctl', 'useradd']:
         if not shutil.which(executable):
             raise ValueError('Required installation tool is missing: ' + executable)
-    if not any(shutil.which(item) for item in ['mysql', 'mariadb']) or not any(shutil.which(item) for item in ['mysqldump', 'mariadb-dump']):
-        raise ValueError('The standard installation requires MySQL backup and restore clients')
+    if values['DB_TYPE'] != 'sqlite':
+        if not any(shutil.which(item) for item in ['mysql', 'mariadb']) or not any(shutil.which(item) for item in ['mysqldump', 'mariadb-dump']):
+            raise ValueError('MySQL/MariaDB installations require MySQL/MariaDB backup and restore clients')
     with tempfile.TemporaryDirectory(prefix='rustdesk-console-install-', dir='/var/tmp') as temporary:
         directory = pathlib.Path(temporary)
         current = {component: load_release(component, getattr(options, component + '_tag'), target, directory) for component in ['backend', 'web']}
@@ -385,13 +388,17 @@ def main():
             private_write(destination / '.updater-integrity.json', json.dumps({'sha256': current[component]['artifact']['sha256']}) + '\n')
             (ROOT / ('current-' + component)).symlink_to(destination, target_is_directory=True)
         (ROOT / 'current-updater').symlink_to(ROOT / 'releases/backend' / current['backend']['version'], target_is_directory=True)
+        github_token = values.pop('GITHUB_TOKEN', '').strip()
         values.update({'DATA_DIR': str(DATA), 'PORT': str(port), 'NODE_ENV': 'production',
                        'SYSTEM_UPDATE_SOCKET': str(IPC / 'control.sock'), 'SYSTEM_UPDATE_MAINTENANCE_FILE': str(MAINTENANCE / 'maintenance.json')})
         write_environment(CONFIG / 'backend.env', values)
         write_environment(CONFIG / 'web.env', {'PORT': '21114', 'BACKEND_URL': f'http://127.0.0.1:{port}', 'BIND_ADDR': '0.0.0.0'})
-        write_environment(CONFIG / 'updater.env', {'SYSTEM_UPDATE_INSTALLATION': str(CONFIG / 'installation.json'),
-                          'SYSTEM_UPDATE_SOCKET': str(IPC / 'control.sock'), 'SYSTEM_UPDATE_SOCKET_GID': account.pw_gid,
-                          'SYSTEM_UPDATE_MAINTENANCE_FILE': str(MAINTENANCE / 'maintenance.json')})
+        updater_env = {'SYSTEM_UPDATE_INSTALLATION': str(CONFIG / 'installation.json'),
+                       'SYSTEM_UPDATE_SOCKET': str(IPC / 'control.sock'), 'SYSTEM_UPDATE_SOCKET_GID': account.pw_gid,
+                       'SYSTEM_UPDATE_MAINTENANCE_FILE': str(MAINTENANCE / 'maintenance.json')}
+        if github_token:
+            updater_env['GITHUB_TOKEN'] = github_token
+        write_environment(CONFIG / 'updater.env', updater_env)
         if values['DB_TYPE'] == 'sqlite':
             database = {'kind': 'sqlite', 'path': str(DATA / 'rustdesk-console.db')}
         else:
@@ -423,7 +430,7 @@ def main():
                          and health('http://127.0.0.1:21114/api/system-update/health', current['backend'], 'backend')
                          and (IPC / 'control.sock').is_socket())
                 if ready:
-                    print('Installed and verified backend, web, API proxy and updater IPC. Initial credentials: /etc/rustdesk-console/backend.env (root only).')
+                    print('Installed and verified backend, web, API proxy and updater IPC. Open http://<host>:21114/setup to create the administrator account.')
                     return
             except (OSError, ValueError):
                 pass

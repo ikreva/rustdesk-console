@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -35,6 +36,8 @@ import {
   ServerManagementService,
   type DeviceBanSyncResult,
 } from '../server-management/server-management.service';
+import { logSafe } from '../../common/logging/log-safe';
+import { normalizeDeviceUuid } from '../../common/utils/device-uuid.util';
 
 @Injectable()
 /**
@@ -51,6 +54,8 @@ import {
  * Manages the permission relationships between device groups and users
  */
 export class DeviceGroupService {
+  private readonly logger = new Logger(DeviceGroupService.name);
+
   constructor(
     @InjectRepository(DeviceGroup)
     private deviceGroupRepository: Repository<DeviceGroup>,
@@ -337,6 +342,9 @@ export class DeviceGroupService {
     deviceGroup.note = note || '';
 
     await this.deviceGroupRepository.save(deviceGroup);
+    this.logger.log(
+      `Device group created: ${deviceGroup.guid} by user ${actorGuid}`,
+    );
 
     return { message: 'Device group created successfully' };
   }
@@ -380,6 +388,7 @@ export class DeviceGroupService {
     }
 
     await this.deviceGroupRepository.save(deviceGroup);
+    this.logger.log(`Device group updated: ${guid} by user ${actorGuid}`);
 
     return { message: 'Device group updated successfully' };
   }
@@ -416,6 +425,9 @@ export class DeviceGroupService {
 
       await deviceGroupRepository.remove(deviceGroup);
     });
+    this.logger.log(
+      `Device group deleted: ${guid} by user ${actorGuid} (${affectedUuids.length} devices ungrouped)`,
+    );
     for (const uuid of affectedUuids) {
       this.strategyService.invalidateDeviceStrategyCache(uuid);
     }
@@ -456,6 +468,9 @@ export class DeviceGroupService {
       );
       this.strategyService.invalidateDeviceStrategyCache(peer.uuid);
     }
+    this.logger.log(
+      `${peers.length} device(s) added to group ${guid} by user ${actorGuid}`,
+    );
 
     return { message: 'Devices added successfully' };
   }
@@ -497,6 +512,9 @@ export class DeviceGroupService {
       );
       this.strategyService.invalidateDeviceStrategyCache(peer.uuid);
     }
+    this.logger.log(
+      `${peers.length} device(s) removed from group ${guid} by user ${actorGuid}`,
+    );
 
     return { message: 'Devices removed successfully' };
   }
@@ -877,6 +895,7 @@ export class DeviceGroupService {
         );
       }
       this.strategyService.invalidateDeviceStrategyCache(guid);
+      this.logger.log(`Device updated: ${guid} by user ${actorGuid}`);
     }
   }
 
@@ -893,13 +912,14 @@ export class DeviceGroupService {
     status: DeviceStatus,
     actorGuid: string,
   ): Promise<DeviceOperationResult> {
+    const normalizedGuids = guids.map(normalizeDeviceUuid);
     const { peers: existingPeers, scope } =
       await this.rbacAuthorizationService.assertDevicesAccess(
         actorGuid,
         'devices.status',
-        guids,
+        normalizedGuids,
       );
-    const uniqueGuids = [...new Set(guids)];
+    const uniqueGuids = [...new Set(normalizedGuids)];
     const succeeded: string[] = [];
     const failed: DeviceOperationFailure[] = [];
 
@@ -970,6 +990,17 @@ export class DeviceGroupService {
             : { remove: deviceIds },
         );
       }
+    }
+
+    if (succeeded.length > 0) {
+      this.logger.log(
+        `${succeeded.length} device(s) ${status === DeviceStatus.ENABLED ? 'enabled' : 'disabled'} by user ${actorGuid}`,
+      );
+    }
+    if (protocolEnforcement && !protocolEnforcement.enforced) {
+      this.logger.warn(
+        `Device status changed in the database but not enforced on hbbs (${protocolEnforcement.reason ?? 'unknown'})`,
+      );
     }
 
     return {
@@ -1092,6 +1123,10 @@ export class DeviceGroupService {
       throw error;
     }
 
+    this.logger.log(
+      `Device deleted: ${guid} (id ${logSafe(deviceId ?? '-')}) by user ${actorGuid}`,
+    );
+
     let protocolEnforcement: DeviceBanSyncResult | undefined;
     if (options.protocolBan !== false && deviceId) {
       protocolEnforcement = await this.syncDeviceBans(actorGuid, {
@@ -1170,7 +1205,33 @@ export class DeviceGroupService {
     const tombstones = await this.deviceTombstoneRepository.find({
       order: { createdAt: 'DESC' },
     });
-    return { data: tombstones };
+    const deletedByGuids = [
+      ...new Set(
+        tombstones
+          .map((tombstone) => tombstone.deletedBy)
+          .filter((guid): guid is string => !!guid),
+      ),
+    ];
+    const actors =
+      deletedByGuids.length > 0
+        ? await this.userRepository.find({
+            where: { guid: In(deletedByGuids) },
+            select: ['guid', 'username', 'displayName'],
+          })
+        : [];
+    const actorNames = new Map(
+      actors.map((actor) => [actor.guid, actor.displayName || actor.username]),
+    );
+    // Resolve the deleter to a readable name for the deleted-device UI while
+    // keeping the raw guid for auditing.
+    return {
+      data: tombstones.map((tombstone) => ({
+        ...tombstone,
+        deletedByName: tombstone.deletedBy
+          ? (actorNames.get(tombstone.deletedBy) ?? tombstone.deletedBy)
+          : null,
+      })),
+    };
   }
 
   /**

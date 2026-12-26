@@ -24,7 +24,7 @@ import { JwtPayload } from '../../../common/services/token.service';
 import { AuthTfaService } from './auth-tfa.service';
 import { AuthEmailService } from './auth-email.service';
 import { AuthDeviceService } from './auth-device.service';
-import { AuthPasskeyService } from './auth-passkey.service';
+import { AuthMfaService } from './auth-mfa.service';
 import { LdapService } from '../../ldap/ldap.service';
 import { UserGroupService } from '../../user-group/user-group.service';
 import { AuthUserHelper } from './auth-user.helper';
@@ -32,6 +32,7 @@ import { AuthResponseHelper } from './auth-response.helper';
 import { LoginSessionService } from './login-session.service';
 import { LoginContext } from './auth-login.helper';
 import { cacheUserStatusSnapshot } from '../../rbac/rbac-request-scope';
+import { logSafe } from '../../../common/logging/log-safe';
 
 /**
  * Authentication service
@@ -53,7 +54,7 @@ export class AuthService {
     private readonly tfaService: AuthTfaService,
     private readonly emailAuthService: AuthEmailService,
     private readonly deviceService: AuthDeviceService,
-    private readonly passkeyService: AuthPasskeyService,
+    private readonly mfaService: AuthMfaService,
     private readonly ldapService: LdapService,
     private readonly userGroupService: UserGroupService,
     private readonly authUserHelper: AuthUserHelper,
@@ -162,7 +163,7 @@ export class AuthService {
 
     const context = this.createLoginContext(loginDto);
 
-    if (session.method === 'tfa') {
+    if (session.method === 'tfa' || session.method === 'passkey_tfa') {
       return this.tfaService.handleTfaLogin(loginDto, context);
     }
     return this.emailAuthService.handleEmailCodeLogin(loginDto, context);
@@ -248,7 +249,7 @@ export class AuthService {
       return await this.ldapService.authenticate(username, password);
     } catch {
       this.logger.debug(
-        `LDAP authentication failed, falling back to local authentication: ${username}`,
+        `LDAP authentication failed, falling back to local authentication: ${logSafe(username)}`,
       );
       return null;
     }
@@ -276,6 +277,7 @@ export class AuthService {
     });
 
     if (!user) {
+      this.logger.warn(`Login failed: unknown user ${logSafe(username)}`);
       throw new UnauthorizedException({
         error: 'Incorrect username or password',
       });
@@ -283,16 +285,25 @@ export class AuthService {
 
     const isPasswordValid = await bcrypt.compare(password, user.password);
     if (!isPasswordValid) {
+      this.logger.warn(
+        `Login failed: wrong password for ${logSafe(user.username)}`,
+      );
       throw new UnauthorizedException({
         error: 'Incorrect username or password',
       });
     }
 
     if (user.status === UserStatus.DISABLED) {
+      this.logger.warn(
+        `Login refused: account disabled ${logSafe(user.username)}`,
+      );
       throw new UnauthorizedException({ error: 'Account has been disabled' });
     }
 
     if (user.status === UserStatus.UNVERIFIED) {
+      this.logger.warn(
+        `Login refused: email not verified ${logSafe(user.username)}`,
+      );
       throw new UnauthorizedException({
         error: 'Please verify your email first',
       });
@@ -302,25 +313,23 @@ export class AuthService {
     const buildPayload = (u: User) =>
       this.authResponseHelper.buildUserPayload(u);
 
-    if (userInfo?.email_verification && user.email) {
-      return this.emailAuthService.initiateEmailVerification(
-        user,
-        buildPayload,
-      );
+    const requirement = await this.mfaService.getRequirement(user, deviceInfo);
+    if (requirement) {
+      return this.mfaService.initiate(user, requirement);
     }
 
-    if (userInfo?.other?.passkey_tfa_enabled) {
-      const hasPasskey = await this.passkeyService.hasCredentials(user.guid);
-      if (hasPasskey) {
-        return this.passkeyService.initiatePasskeyTfa(user, buildPayload);
-      }
-    }
-
-    if (user.tfaSecret) {
-      return this.tfaService.initiateTfaLogin(user, buildPayload);
-    } else if (userInfo?.other?.tfa_enforce) {
+    if (userInfo?.other?.tfa_enforce) {
+      const setupData = await this.tfaService.setupEnforcedTfa(user);
+      const session = await this.loginSessionService.createSession({
+        userGuid: user.guid,
+        method: 'enforce_tfa_setup',
+        deleteExisting: true,
+      });
       return {
-        type: 'enforce_tfa',
+        type: 'enforce_tfa_setup',
+        secret: session.guid,
+        tfa_setup_secret: setupData.secret,
+        tfa_setup_otpauth_url: setupData.otpauth_url,
         user: buildPayload(user),
       };
     }
@@ -385,6 +394,37 @@ export class AuthService {
     }
 
     return this.authResponseHelper.buildCurrentUserPayload(user);
+  }
+
+  /**
+   * Verify the TOTP code during the enforce_tfa_setup login flow.
+   * Delegates to AuthTfaService which handles session validation,
+   * TOTP verification, secret binding, and login completion.
+   */
+  async verifyEnforceTfaSetup(
+    secret: string,
+    code: string,
+    deviceInfo?: DeviceInfoDto,
+  ): Promise<LoginResponse> {
+    const context: LoginContext = {
+      generateToken: (user, deviceId, deviceUuid) =>
+        this.tokenService.generateToken(user, deviceId, deviceUuid),
+      createOrUpdateDevice: (userGuid, deviceId, deviceUuid, devInfo) =>
+        this.deviceService.createOrUpdateDevice(
+          userGuid,
+          deviceId,
+          deviceUuid,
+          devInfo,
+        ),
+      buildUserPayload: (user) =>
+        this.authResponseHelper.buildUserPayload(user),
+    };
+    return this.tfaService.handleEnforceTfaSetupVerify(
+      secret,
+      code,
+      context,
+      deviceInfo,
+    );
   }
 
   /**

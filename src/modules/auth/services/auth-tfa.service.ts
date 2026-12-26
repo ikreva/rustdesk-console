@@ -9,13 +9,13 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { authenticator } from 'otplib';
 import { User, UserStatus } from '../../user/entities/user.entity';
-import { LoginDto } from '../dto/auth.dto';
+import { LoginDto, DeviceInfoDto } from '../dto/auth.dto';
 import { LoginResponse } from '../../../common/interfaces';
-import { TFA_LOGIN_SESSION_EXPIRY_MINUTES } from '../auth.constants';
 import { LoginSessionService } from './login-session.service';
 import { AuthUserHelper } from './auth-user.helper';
 import { AuthLoginHelper, LoginContext } from './auth-login.helper';
-import { UserPayload } from './auth-response.helper';
+import { errorTrace } from '../../../common/logging/error-trace';
+import { logSafe } from '../../../common/logging/log-safe';
 
 @Injectable()
 export class AuthTfaService {
@@ -36,7 +36,7 @@ export class AuthTfaService {
         token: code,
       });
     } catch (error) {
-      this.logger.error('TFA verification failed', error);
+      this.logger.error('TFA verification failed', errorTrace(error));
       return false;
     }
   }
@@ -73,6 +73,9 @@ export class AuthTfaService {
 
       const isValid = this.verifyTfaCode(user.tfaSecret, currentCode);
       if (!isValid) {
+        this.logger.warn(
+          `TFA reset rejected: wrong current code for ${logSafe(user.username)}`,
+        );
         throw new UnauthorizedException(
           'Current verification code is incorrect',
         );
@@ -126,6 +129,9 @@ export class AuthTfaService {
 
     const isValid = this.verifyTfaCode(pendingSecret, code);
     if (!isValid) {
+      this.logger.warn(
+        `TFA binding rejected: wrong code for ${logSafe(user.username)}`,
+      );
       throw new UnauthorizedException(
         'Incorrect verification code, please try again',
       );
@@ -138,6 +144,7 @@ export class AuthTfaService {
     user.setUserInfo(userInfo);
 
     await this.userRepository.save(user);
+    this.logger.log(`TFA enabled for user ${logSafe(user.username)}`);
 
     return { message: '2FA bound successfully' };
   }
@@ -169,49 +176,109 @@ export class AuthTfaService {
 
     const isValid = this.verifyTfaCode(user.tfaSecret, code);
     if (!isValid) {
+      this.logger.warn(
+        `TFA disable rejected: wrong code for ${logSafe(user.username)}`,
+      );
       throw new UnauthorizedException('Incorrect verification code');
     }
 
     user.tfaSecret = '';
     await this.userRepository.save(user);
+    this.logger.log(`TFA disabled for user ${logSafe(user.username)}`);
 
     return { message: '2FA disabled' };
   }
 
   /**
-   * Initiate TFA login verification
-   * Called after password verification succeeds when the user has TFA enabled.
-   *
-   * Security note:
-   * Creates a one-time login session; the returned secret field is actually the session's guid (UUID).
-   * The client sends this value back via the secret field during second-step verification.
-   * The TFA secret (tfaSecret) always stays on the server and is never returned to the client.
-   *
-   * @param user User who has passed password verification
-   * @param buildUserPayload Callback that builds the user info payload
-   * @returns Login response containing the session identifier secret (actually the guid); type is email_check for client compatibility
+   * Generate a TOTP secret for a user who has tfa_enforce but no 2FA configured.
+   * Called during login to let the user set up TOTP before entering the console.
    */
-  async initiateTfaLogin(
+  async setupEnforcedTfa(
     user: User,
-    buildUserPayload: (user: User) => UserPayload,
-  ): Promise<LoginResponse> {
-    const session = await this.loginSessionService.createSession({
-      userGuid: user.guid,
-      method: 'tfa',
-      expiryMinutes: TFA_LOGIN_SESSION_EXPIRY_MINUTES,
-      deleteExisting: true,
-    });
+  ): Promise<{ secret: string; otpauth_url: string }> {
+    const userInfo = user.getUserInfo();
+    const secret = authenticator.generateSecret();
+    const otpauthUrl = authenticator.keyuri(user.username, 'RustDesk', secret);
 
-    this.logger.log(
-      `User ${user.username} login requires TFA verification; session created`,
-    );
+    userInfo.other = userInfo.other || {};
+    userInfo.other.tfa_pending_secret = secret;
+    user.setUserInfo(userInfo);
+
+    await this.userRepository.update({ guid: user.guid }, { info: user.info });
 
     return {
-      type: 'email_check',
-      tfa_type: 'tfa_check',
-      secret: session.guid,
-      user: buildUserPayload(user),
+      secret,
+      otpauth_url: otpauthUrl,
     };
+  }
+
+  /**
+   * Verify the TOTP code during the enforce_tfa_setup login flow.
+   * On success, binds the TOTP secret and completes the login.
+   */
+  async handleEnforceTfaSetupVerify(
+    secret: string,
+    code: string,
+    context: LoginContext,
+    deviceInfo?: DeviceInfoDto,
+  ): Promise<LoginResponse> {
+    const session = await this.loginSessionService.findByGuid(secret, {
+      method: 'enforce_tfa_setup',
+      used: false,
+      checkExpiry: true,
+    });
+
+    if (!session) {
+      throw new UnauthorizedException({
+        error: 'Login session expired or invalid, please log in again',
+      });
+    }
+
+    const user = await this.authUserHelper.findByGuid(session.userGuid, {
+      withTfaSecret: true,
+      withPassword: true,
+    });
+
+    if (!user) {
+      throw new UnauthorizedException({ error: 'User does not exist' });
+    }
+
+    const userInfo = user.getUserInfo();
+    const pendingSecret = userInfo.other?.tfa_pending_secret as
+      string | undefined;
+
+    if (!pendingSecret) {
+      throw new UnauthorizedException({
+        error: 'No pending 2FA setup found, please log in again',
+      });
+    }
+
+    const isValid = this.verifyTfaCode(pendingSecret, code);
+    if (!isValid) {
+      this.logger.warn(
+        `Enforce TFA setup rejected: wrong code for ${logSafe(user.username)}`,
+      );
+      throw new UnauthorizedException(
+        'Incorrect verification code, please try again',
+      );
+    }
+
+    user.tfaSecret = pendingSecret;
+    userInfo.other = userInfo.other || {};
+    delete userInfo.other.tfa_pending_secret;
+    user.setUserInfo(userInfo);
+    await this.userRepository.save(user);
+    this.logger.log(
+      `TFA enabled via enforce setup for user ${logSafe(user.username)}`,
+    );
+
+    return this.authLoginHelper.completeLogin({
+      user,
+      session,
+      context,
+      deviceInfo,
+      successMessage: `User ${logSafe(user.username)} completed enforced TFA setup and logged in`,
+    });
   }
 
   /**
@@ -235,12 +302,16 @@ export class AuthTfaService {
     }
 
     const session = await this.loginSessionService.findByGuid(secret, {
-      method: 'tfa',
       used: false,
       checkExpiry: true,
     });
 
-    if (!session) {
+    if (
+      !session ||
+      (session.method !== 'tfa' &&
+        session.method !== 'passkey_tfa' &&
+        session.method !== 'enforce_tfa_setup')
+    ) {
       throw new UnauthorizedException({
         error: 'Login session expired or invalid, please log in again',
       });
@@ -255,8 +326,65 @@ export class AuthTfaService {
       throw new UnauthorizedException({ error: 'User does not exist' });
     }
 
+    // The administrator can require email verification. Do not let a stale
+    // TOTP/Passkey challenge complete the login and bypass that policy.
+    if (user.getUserInfo().email_verification) {
+      throw new UnauthorizedException({
+        error:
+          'Email verification is required for this account, please log in again',
+      });
+    }
+
     if (username && user.username !== username && user.email !== username) {
       throw new UnauthorizedException({ error: 'User info mismatch' });
+    }
+
+    if (session.method === 'enforce_tfa_setup') {
+      const userInfo = user.getUserInfo();
+      const pendingSecret = userInfo.other?.tfa_pending_secret as
+        string | undefined;
+
+      if (!pendingSecret) {
+        throw new UnauthorizedException({
+          error: 'No pending 2FA setup found, please log in again',
+        });
+      }
+
+      const isValidTfa = this.verifyTfaCode(pendingSecret, tfaCode);
+      if (!isValidTfa) {
+        this.logger.warn(
+          `Enforce TFA setup rejected: wrong code for ${logSafe(user.username)}`,
+        );
+        throw new UnauthorizedException({
+          error: 'Incorrect two-factor authentication code',
+        });
+      }
+
+      user.tfaSecret = pendingSecret;
+      userInfo.other = userInfo.other || {};
+      delete userInfo.other.tfa_pending_secret;
+      user.setUserInfo(userInfo);
+      await this.userRepository.save(user);
+      this.logger.log(
+        `TFA enabled via enforce setup for user ${logSafe(user.username)}`,
+      );
+
+      if (user.status === UserStatus.DISABLED) {
+        this.logger.warn(
+          `Login refused: account disabled ${logSafe(user.username)}`,
+        );
+        throw new UnauthorizedException({ error: 'Account has been disabled' });
+      }
+
+      return this.authLoginHelper.completeLogin({
+        user,
+        session,
+        context,
+        deviceId: id,
+        deviceUuid: uuid,
+        deviceInfo,
+        successMessage: `User ${logSafe(user.username)} completed enforced TFA setup and logged in`,
+      });
     }
 
     if (!user.tfaSecret) {
@@ -267,12 +395,18 @@ export class AuthTfaService {
 
     const isValidTfa = this.verifyTfaCode(user.tfaSecret, tfaCode);
     if (!isValidTfa) {
+      this.logger.warn(
+        `Login failed: wrong TFA code for ${logSafe(user.username)}`,
+      );
       throw new UnauthorizedException({
         error: 'Incorrect two-factor authentication code',
       });
     }
 
     if (user.status === UserStatus.DISABLED) {
+      this.logger.warn(
+        `Login refused: account disabled ${logSafe(user.username)}`,
+      );
       throw new UnauthorizedException({ error: 'Account has been disabled' });
     }
 
@@ -283,7 +417,7 @@ export class AuthTfaService {
       deviceId: id,
       deviceUuid: uuid,
       deviceInfo,
-      successMessage: `User ${user.username} TFA authentication succeeded, logged in`,
+      successMessage: `User ${logSafe(user.username)} TFA authentication succeeded, logged in`,
     });
   }
 }

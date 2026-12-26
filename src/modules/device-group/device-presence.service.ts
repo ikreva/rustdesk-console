@@ -2,7 +2,9 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Peer, PeerStatus } from '../../common/entities/peer.entity';
+import { DeviceTombstone } from './entities/device-tombstone.entity';
 import { isolatedDeviceUuid } from '../../common/utils/device-identity.util';
+import { normalizeDeviceUuid } from '../../common/utils/device-uuid.util';
 import {
   HbbsPeerSnapshot,
   HbbsPeerSnapshotEntry,
@@ -31,6 +33,17 @@ export interface DevicePresenceView {
 export interface DevicePresenceMismatch {
   count: number;
   device_ids: string[];
+  /**
+   * Present only for `hbbs_only`: ids that match a deleted-device tombstone.
+   * The mismatch is still counted, but the deletion explains it and the
+   * operator can restore the device instead of debugging the network.
+   */
+  tombstoned?: {
+    count: number;
+    device_ids: string[];
+    /** Subset of `device_ids` whose tombstone recorded a protocol ban. */
+    banned_device_ids: string[];
+  };
 }
 
 export interface DevicePresenceReport {
@@ -54,6 +67,8 @@ export interface DevicePresenceEnrichment {
   available: boolean;
   reason?: 'not_configured' | 'upstream_error';
   checked_at: string;
+  /** Lowercased hostname of the managed hbbs server supplying this presence data. */
+  sourceHost?: string;
   /** Presence views keyed by the Console peer UUID. */
   byUuid: Map<string, DevicePresenceView>;
   /** Present only when the caller asked for a deployment-wide comparison. */
@@ -98,6 +113,8 @@ export class DevicePresenceService {
   constructor(
     @InjectRepository(Peer)
     private readonly peerRepository: Repository<Peer>,
+    @InjectRepository(DeviceTombstone)
+    private readonly tombstoneRepository: Repository<DeviceTombstone>,
     private readonly serverManagement: ServerManagementService,
   ) {}
 
@@ -126,6 +143,7 @@ export class DevicePresenceService {
     return {
       available: true,
       checked_at: snapshot.checked_at,
+      ...(snapshot.sourceHost ? { sourceHost: snapshot.sourceHost } : {}),
       byUuid,
       ...(includeReport
         ? { report: await this.buildReport(snapshot, onlineAfter) }
@@ -137,14 +155,16 @@ export class DevicePresenceService {
     const byUuidAndId = new Map<string, HbbsPeerSnapshotEntry>();
     const byIsolatedUuid = new Map<string, HbbsPeerSnapshotEntry>();
     for (const peer of snapshot.peers) {
-      // Both sources carry the client UUID in the same standard base64 text:
-      // the client sends `encode64(rawUuidBytes)` to the Console API, and hbbs
-      // re-encodes the raw bytes with standard base64 in `/v1/peers`. The text
-      // is therefore the canonical comparison key; decoding it would compare
-      // against Console's still-encoded value (and non-printable UUID bytes
-      // would be discarded outright).
+      // hbbs reports the client UUID as standard base64: it re-encodes the
+      // raw UUID bytes with standard base64 in `/v1/peers`, and desktop
+      // clients send the base64 of the UUID text. Console stores the
+      // canonical UUID text, so normalise the hbbs value before comparing.
+      // Indexing the raw text as well keeps pre-migration rows working.
       if (!peer.uuid) continue;
-      byUuidAndId.set(identityKey(peer.uuid, peer.id), peer);
+      const canonical = normalizeDeviceUuid(peer.uuid);
+      byUuidAndId.set(identityKey(canonical, peer.id), peer);
+      if (canonical !== peer.uuid)
+        byUuidAndId.set(identityKey(peer.uuid, peer.id), peer);
       byIsolatedUuid.set(isolatedDeviceUuid(peer.uuid, peer.id), peer);
     }
     return { byUuidAndId, byIsolatedUuid };
@@ -201,9 +221,37 @@ export class DevicePresenceService {
     const peers = await this.peerRepository.find({
       select: ['uuid', 'id', 'status', 'lastHeartbeat'],
     });
+    const tombstones = await this.tombstoneRepository.find({
+      select: ['uuid', 'deviceId', 'banned'],
+    });
     // Use the same exact matching as the per-device views so clone isolation
     // (derived Console key) does not show up as a false mismatch.
     const index = this.index(snapshot);
+    const tombstoneByUuid = new Map(
+      tombstones.map((tombstone) => [tombstone.uuid, tombstone]),
+    );
+    // Legacy tombstones must be scoped to the ID they were written for:
+    // a UUID-only match would mark a different clone or a replacement machine
+    // that reused the freed ID as deleted.
+    const tombstoneByIdentity = new Map(
+      tombstones.map((tombstone) => [
+        identityKey(tombstone.uuid, tombstone.deviceId),
+        tombstone,
+      ]),
+    );
+    const findTombstone = (entry: HbbsPeerSnapshotEntry) => {
+      if (!entry.uuid) return undefined;
+      return (
+        // Clone-isolation key derived from the hbbs UUID and ID.
+        tombstoneByUuid.get(isolatedDeviceUuid(entry.uuid, entry.id)) ??
+        // Raw client UUID written before UUID normalization.
+        tombstoneByIdentity.get(identityKey(entry.uuid, entry.id)) ??
+        // Canonical UUID written after normalization but before isolation.
+        tombstoneByIdentity.get(
+          identityKey(normalizeDeviceUuid(entry.uuid), entry.id),
+        )
+      );
+    };
     const consoleOnline = new Set(
       peers
         .filter(
@@ -231,10 +279,15 @@ export class DevicePresenceService {
     }
 
     const hbbsOnline = snapshot.peers.filter((peer) => peer.online);
-    const hbbsOnly = new Set(
-      hbbsOnline
-        .filter((peer) => !matchedHbbsIds.has(peer.id))
-        .map((peer) => peer.id),
+    const hbbsOnlyEntries = hbbsOnline.filter(
+      (peer) => !matchedHbbsIds.has(peer.id),
+    );
+    const hbbsOnly = new Set(hbbsOnlyEntries.map((peer) => peer.id));
+    const tombstonedOnline = hbbsOnlyEntries.filter(
+      (peer) => findTombstone(peer) !== undefined,
+    );
+    const bannedTombstonedOnline = tombstonedOnline.filter(
+      (peer) => findTombstone(peer)?.banned === true,
     );
 
     const hbbsMismatch = {
@@ -245,9 +298,20 @@ export class DevicePresenceService {
       count: consoleOnlineHbbsOffline.size,
       device_ids: sortIds(consoleOnlineHbbsOffline),
     };
-    const hbbsOnlyMismatch = {
+    const hbbsOnlyMismatch: DevicePresenceMismatch = {
       count: hbbsOnly.size,
       device_ids: sortIds(hbbsOnly),
+      ...(tombstonedOnline.length > 0
+        ? {
+            tombstoned: {
+              count: tombstonedOnline.length,
+              device_ids: sortIds(tombstonedOnline.map((peer) => peer.id)),
+              banned_device_ids: sortIds(
+                bannedTombstonedOnline.map((peer) => peer.id),
+              ),
+            },
+          }
+        : {}),
     };
 
     return {

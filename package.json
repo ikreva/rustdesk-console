@@ -1,6 +1,6 @@
 {
   "name": "rustdesk-console",
-  "version": "1.11.0",
+  "version": "1.15.0",
   "description": "Remote Desktop Management Console for RustDesk - An open-source console designed for self-hosting, as an alternative to RustDesk Server Pro.",
   "author": "databk",
   "private": false,
@@ -81,7 +81,7 @@
     "systeminformation": "^5.33.1",
     "typeorm": "^0.3.31",
     "uuid": "^13.0.2",
-    "ws": "8.23.0"
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",

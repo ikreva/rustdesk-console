@@ -67,8 +67,27 @@ export class WebClientController {
     @Query() query: WebClientDevicesDto,
   ) {
     this.service.requireConfiguration();
+    const [scope, cameraScope] = await Promise.all([
+      this.authorization.requireScope(actorGuid),
+      this.authorization.getCameraScope(actorGuid),
+    ]);
+    return this.peers.getAccessiblePeers(
+      actorGuid,
+      query,
+      false,
+      scope,
+      cameraScope,
+    );
+  }
+
+  @Get('device-groups')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermission('web_client.connect')
+  async getDeviceGroups(@CurrentUser('id') actorGuid: string) {
+    this.service.requireConfiguration();
     const scope = await this.authorization.requireScope(actorGuid);
-    return this.peers.getAccessiblePeers(actorGuid, query, false, scope);
+    const data = await this.peers.getAccessibleDeviceGroups(scope);
+    return { data };
   }
 
   // 申请由服务内做对象级授权并记录拒绝，避免通用拦截器保存票据。
@@ -79,7 +98,11 @@ export class WebClientController {
     @CurrentUser() actor: WebClientActor,
     @Body() dto: WebClientSessionDto,
   ) {
-    return this.sessions.create(actor, dto.targetId);
+    return this.sessions.create(
+      actor,
+      dto.targetId,
+      dto.mode === 'camera' ? 'camera' : 'desktop',
+    );
   }
 
   @Post('sessions/:guid/files')
@@ -91,6 +114,31 @@ export class WebClientController {
     @Body(new WebClientEmptyBodyPipe()) _body: unknown,
   ) {
     return this.sessions.createFile(actor, guid);
+  }
+
+  @Post('sessions/:guid/webrtc')
+  @Header('Cache-Control', 'no-store')
+  @HttpCode(200)
+  markWebRtcOpen(
+    @CurrentUser() actor: WebClientActor,
+    @Param('guid', new ParseUUIDPipe()) guid: string,
+    @Body(new WebClientEmptyBodyPipe()) _body: unknown,
+  ) {
+    return this.sessions.markWebRtcOpen(actor, guid);
+  }
+
+  @Get('sessions/:guid/status')
+  // High per-IP flood cap so up to 256 NAT-shared sessions (4 req/min each)
+  // never collide; per-authenticated-session rate limits are enforced inside
+  // WebClientSessionService.checkActive().
+  @Throttle({ default: { ttl: 60_000, limit: 1500 } })
+  @Header('Cache-Control', 'no-store')
+  @RequirePermission('web_client.connect')
+  checkSessionStatus(
+    @CurrentUser() actor: WebClientActor,
+    @Param('guid', new ParseUUIDPipe()) guid: string,
+  ) {
+    return this.sessions.checkActive(actor, guid);
   }
 
   @Post('sessions/:guid/events')

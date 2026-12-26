@@ -81,33 +81,57 @@ function envelope(bytes: Buffer, allowed: number[]): [number, Buffer] {
 
 export interface ProtocolBinding {
   targetId: string;
-  kind: 'desktop' | 'file';
+  kind: 'desktop' | 'camera' | 'file';
   serverPublicKey: string;
   relayUuid?: string;
+  webrtcEnabled?: boolean;
+}
+
+function expectedConnType(kind: ProtocolBinding['kind']): number {
+  if (kind === 'file') return 1;
+  if (kind === 'camera') return 4;
+  return 0;
+}
+
+const MAX_SDP_BYTES = 12 * 1024;
+const MAX_ICE_CANDIDATE_BYTES = 2048;
+
+export interface PunchHoleValidationResult {
+  hasWebRtcOffer: boolean;
 }
 
 export function validatePunchHoleRequest(
   bytes: Buffer,
   binding: ProtocolBinding,
-): void {
+): PunchHoleValidationResult {
   const [, body] = envelope(bytes, [8]);
-  // FILE_TRANSFER=1；2 是 PORT_FORWARD，不能用作文件会话。
-  const values = fields(body, {
+  // DEFAULT_CONN=0，FILE_TRANSFER=1，VIEW_CAMERA=4；PORT_FORWARD=2、RDP=3、TERMINAL=5 始终拒绝。
+  // field 12 = webrtc_sdp_offer（仅当管理员开启 webrtcEnabled 时对桌面会话允许；文件与摄像头始终走受控中继）。
+  const allowWebRtc = Boolean(
+    binding.webrtcEnabled && binding.kind === 'desktop',
+  );
+  const schema: Record<number, Field> = {
     1: { wire: 2, max: 256 },
     2: { wire: 0, max: 2 },
     3: { wire: 2, max: 128 },
-    4: { wire: 0, max: 1 },
+    4: { wire: 0, max: 4 },
     6: { wire: 2, max: 64 },
     8: { wire: 0, max: 1 },
-  });
+  };
+  if (allowWebRtc) {
+    schema[12] = { wire: 2, max: MAX_SDP_BYTES };
+  }
+  const values = fields(body, schema);
   if (
     string(values, 1) !== binding.targetId ||
     string(values, 3) !== binding.serverPublicKey ||
-    number(values, 4) !== (binding.kind === 'file' ? 1 : 0) ||
+    number(values, 4) !== expectedConnType(binding.kind) ||
     number(values, 8) !== 1
   )
     return invalid();
   string(values, 6);
+  const sdpOffer = allowWebRtc ? string(values, 12) : '';
+  return { hasWebRtcOffer: sdpOffer.length > 0 };
 }
 
 export function validateRequestRelay(
@@ -119,22 +143,26 @@ export function validateRequestRelay(
     1: { wire: 2, max: 256 },
     2: { wire: 2, max: 36 },
     6: { wire: 2, max: 128 },
-    7: { wire: 0, max: 1 },
+    7: { wire: 0, max: 4 },
   });
   if (
     !binding.relayUuid ||
     string(values, 1) !== binding.targetId ||
     string(values, 2) !== binding.relayUuid ||
     string(values, 6) !== binding.serverPublicKey ||
-    number(values, 7) !== (binding.kind === 'file' ? 1 : 0)
+    number(values, 7) !== expectedConnType(binding.kind)
   )
     return invalid();
 }
 
 export type RendezvousReply =
-  { refused: true } | { refused: false; relayUuid: string };
+  | { refused: true }
+  | { refused: false; relayUuid: string; hasWebRtcAnswer: boolean };
 
-export function readRendezvousReply(bytes: Buffer): RendezvousReply {
+export function readRendezvousReply(
+  bytes: Buffer,
+  webrtcEnabled = false,
+): RendezvousReply {
   const [field, body] = envelope(bytes, [11, 19]);
   if (field === 11) {
     // 仅保留原生的离线/拒绝答复；直连成功或其它传输不适用于此网关。
@@ -149,7 +177,7 @@ export function readRendezvousReply(bytes: Buffer): RendezvousReply {
     string(values, 7);
     return { refused: true };
   }
-  const values = fields(body, {
+  const relaySchema: Record<number, Field> = {
     1: { wire: 2, max: 128 },
     2: { wire: 2, max: 36 },
     3: { wire: 2, max: 2048 },
@@ -160,7 +188,11 @@ export function readRendezvousReply(bytes: Buffer): RendezvousReply {
     9: { wire: 0 },
     10: { wire: 2, max: 128 },
     11: { wire: 0, max: 65535 },
-  });
+  };
+  if (webrtcEnabled) {
+    relaySchema[12] = { wire: 2, max: MAX_SDP_BYTES };
+  }
+  const values = fields(body, relaySchema);
   if (values.has(4) && values.has(5)) return invalid();
   for (const field of [3, 4, 6, 7]) string(values, field);
   if (string(values, 6)) return { refused: true };
@@ -171,5 +203,56 @@ export function readRendezvousReply(bytes: Buffer): RendezvousReply {
     )
   )
     return invalid();
-  return { refused: false, relayUuid };
+  const sdpAnswer = webrtcEnabled ? string(values, 12) : '';
+  return {
+    refused: false,
+    relayUuid,
+    hasWebRtcAnswer: sdpAnswer.length > 0,
+  };
+}
+
+/**
+ * Fast check for whether a RendezvousMessage buffer wraps field 29 (IceCandidate).
+ * Callers must still pass the buffer to `validateIceCandidate` before forwarding.
+ */
+export function isIceCandidateEnvelope(bytes: Buffer): boolean {
+  try {
+    envelope(bytes, [29]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates a trickle IceCandidate RendezvousMessage (envelope field 29).
+ * Only permitted during an active WebRTC signaling handshake.
+ */
+export function validateIceCandidate(
+  bytes: Buffer,
+  binding: ProtocolBinding,
+  direction: 'browser' | 'upstream',
+): void {
+  if (!binding.webrtcEnabled || binding.kind !== 'desktop') return invalid();
+  const [, body] = envelope(bytes, [29]);
+  const schema: Schema =
+    direction === 'browser'
+      ? {
+          1: { wire: 2, max: 256 },
+          3: { wire: 2, max: 256 },
+          4: { wire: 2, max: MAX_ICE_CANDIDATE_BYTES },
+        }
+      : {
+          1: { wire: 2, max: 256 },
+          2: { wire: 2, max: 128 },
+          3: { wire: 2, max: 256 },
+          4: { wire: 2, max: MAX_ICE_CANDIDATE_BYTES },
+        };
+  const values = fields(body, schema);
+  const id = string(values, 1);
+  if (direction === 'browser' && id && id !== binding.targetId)
+    return invalid();
+  string(values, 3);
+  const candidate = string(values, 4);
+  if (!candidate) return invalid();
 }

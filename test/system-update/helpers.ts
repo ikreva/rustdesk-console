@@ -91,6 +91,17 @@ export async function testHarness() {
       web: testRelease('web', '1.0.0'),
     },
     database: { kind: 'sqlite', path: join(root, 'data', 'console.db') },
+    docker: {
+      socketPath: '/var/run/docker.sock',
+      backendId: '1'.repeat(64),
+      backendName: 'rustdesk-console',
+      backendImage: 'databk/rustdesk-console:1.0.0',
+      backendImageId: 'sha256:' + '1'.repeat(64),
+      webId: '2'.repeat(64),
+      webName: 'rustdesk-console-web',
+      webImage: 'databk/rustdesk-console-web:1.0.0',
+      webImageId: 'sha256:' + '2'.repeat(64),
+    },
   };
   const events: string[] = [];
   const deployment: jest.Mocked<DeploymentAdapter> = {

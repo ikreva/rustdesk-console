@@ -44,7 +44,7 @@ interface GithubDispatchInputs {
 
 function resolveWorkflowFile(os: string, arch: string | undefined): string {
   if (os === 'all') {
-    return 'flutter-build.yml';
+    return 'build-rustdesk.yml';
   }
   if (!arch) {
     throw new BadRequestException(
@@ -118,6 +118,7 @@ export class CustomClientService {
       os: dto.os,
       arch: dto.os === 'all' ? 'all' : (dto.arch ?? ''),
       custom: dto.custom ? JSON.stringify(dto.custom) : undefined,
+      configName: dto.configName ?? null,
       status: 'pending',
       buildToken: buildToken,
     });
@@ -237,6 +238,21 @@ export class CustomClientService {
       throw new BadRequestException('Invalid filename');
     }
     return filePath;
+  }
+
+  async getDownloadFilename(
+    uuid: string,
+    filename: string,
+    userGuid: string,
+  ): Promise<string> {
+    const build = await this.findOwnedBuild(uuid, userGuid);
+    if (build.configName) {
+      const ext = filename.includes('.')
+        ? filename.slice(filename.lastIndexOf('.'))
+        : '';
+      return `${build.configName}${ext}`;
+    }
+    return filename;
   }
 
   async getBuildConfig(
@@ -398,7 +414,8 @@ export class CustomClientService {
         action_required: 'action_required',
         stale: 'failed',
       };
-      const newStatus = conclusionToStatus[runData.conclusion ?? 'failure'] ?? 'failed';
+      const newStatus =
+        conclusionToStatus[runData.conclusion ?? 'failure'] ?? 'failed';
       await this.buildRepository.update(
         { uuid },
         {
@@ -409,10 +426,7 @@ export class CustomClientService {
       this.logger.log(
         `Build ${uuid} status auto-updated to ${newStatus} via GitHub API`,
       );
-    } else if (
-      runData.status === 'in_progress' &&
-      build.status === 'pending'
-    ) {
+    } else if (runData.status === 'in_progress' && build.status === 'pending') {
       await this.buildRepository.update(
         { uuid, status: 'pending' },
         { status: 'building' },
@@ -438,10 +452,7 @@ export class CustomClientService {
     return build;
   }
 
-  private assertBuildToken(
-    build: CustomClientBuild,
-    buildToken: string,
-  ): void {
+  private assertBuildToken(build: CustomClientBuild, buildToken: string): void {
     const tokenBuffer = Buffer.from(buildToken);
     const expectedBuffer = Buffer.from(build.buildToken);
     if (
